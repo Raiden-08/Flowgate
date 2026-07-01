@@ -1,0 +1,325 @@
+services:
+
+  # ==========================================================
+  # PostgreSQL
+  # Stores FlowGate configuration
+  # ==========================================================
+  postgres-db:
+    image: postgres:15-alpine
+
+    container_name: flowgate-postgres
+
+    restart: unless-stopped
+
+    environment:
+      POSTGRES_USER: flowgate_admin
+      POSTGRES_PASSWORD: flowgate_secure_pass
+      POSTGRES_DB: flowgate_config
+
+    ports:
+      - "5432:5432"
+
+    volumes:
+      - ./volumes/postgres:/var/lib/postgresql/data
+
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U flowgate_admin -d flowgate_config"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+    networks:
+      - flowgate
+
+
+  # ==========================================================
+  # Redis
+  # Authentication cache
+  # Route cache
+  # Token buckets
+  # ==========================================================
+  redis-cache:
+
+    image: redis:7-alpine
+
+    container_name: flowgate-redis
+
+    restart: unless-stopped
+
+    command:
+      - redis-server
+      - --appendonly
+      - "yes"
+
+    ports:
+      - "6379:6379"
+
+    volumes:
+      - ./volumes/redis:/data
+
+    healthcheck:
+      test: ["CMD", "redis-cli", "PING"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+    networks:
+      - flowgate
+
+
+  # ==========================================================
+  # Apache Kafka (KRaft)
+  # ==========================================================
+  kafka-broker:
+
+    image: apache/kafka:3.7.0
+
+    container_name: flowgate-kafka
+
+    restart: unless-stopped
+
+    ports:
+      - "9092:9092"
+      - "29092:29092"
+
+    environment:
+
+      CLUSTER_ID: MkU3OEVBNTcwNTJENDM2Qk
+
+      KAFKA_NODE_ID: 1
+
+      KAFKA_PROCESS_ROLES: broker,controller
+
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka-broker:29093
+
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+
+      KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:29093,PLAINTEXT_HOST://:29092
+
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka-broker:9092,PLAINTEXT_HOST://localhost:29092
+
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT,PLAINTEXT_HOST:PLAINTEXT
+
+      KAFKA_NUM_PARTITIONS: 4
+
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+
+    volumes:
+      - ./volumes/kafka:/var/lib/kafka/data
+
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "/opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --list >/dev/null 2>&1 || exit 1"
+        ]
+      interval: 15s
+      timeout: 10s
+      retries: 10
+
+    networks:
+      - flowgate
+
+
+  # ==========================================================
+  # Kafka UI
+  # ==========================================================
+  kafka-ui:
+
+    image: provectuslabs/kafka-ui:latest
+
+    container_name: flowgate-kafka-ui
+
+    restart: unless-stopped
+
+    depends_on:
+      kafka-broker:
+        condition: service_healthy
+
+    ports:
+      - "8085:8080"
+
+    environment:
+
+      KAFKA_CLUSTERS_0_NAME: FlowGate
+
+      KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: kafka-broker:9092
+
+    networks:
+      - flowgate
+
+
+  # ==========================================================
+  # TimescaleDB
+  # Telemetry Storage
+  # ==========================================================
+  timescaledb:
+
+    image: timescale/timescaledb:latest-pg15
+
+    container_name: flowgate-timescaledb
+
+    restart: unless-stopped
+
+    environment:
+
+      POSTGRES_USER: telemetry_admin
+
+      POSTGRES_PASSWORD: telemetry_pass
+
+      POSTGRES_DB: telemetry
+
+    ports:
+      - "5433:5432"
+
+    volumes:
+      - ./volumes/timescaledb:/var/lib/postgresql/data
+
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U telemetry_admin"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+    networks:
+      - flowgate
+
+  mock-backend:
+    build:
+      context: .
+      dockerfile: infra/docker/MockBackend.Dockerfile
+
+    container_name: flowgate-mock-backend
+
+    ports:
+      - "9000:9000"
+
+    restart: unless-stopped
+
+    networks:
+      - flowgate
+
+  control-plane:
+    build:
+      context: .
+      dockerfile: infra/docker/ControlPlane.Dockerfile
+
+    container_name: flowgate-control-plane
+
+    restart: unless-stopped
+
+    environment:
+
+      DATABASE_URL: postgresql://flowgate_admin:flowgate_secure_pass@postgres-db:5432/flowgate_config
+
+    depends_on:
+
+      postgres-db:
+        condition: service_healthy
+
+    ports:
+
+      - "8001:8001"
+
+    networks:
+      - flowgate
+  
+  gateway:
+    build:
+      context: .
+      dockerfile: infra/docker/Gateway.Dockerfile
+
+    container_name: flowgate-gateway
+
+    restart: unless-stopped
+
+    environment:
+
+      NODE_ID: gateway-1
+
+      DATABASE_URL: postgresql://flowgate_admin:flowgate_secure_pass@postgres-db:5432/flowgate_config
+
+      REDIS_URL: redis://redis-cache:6379/0
+
+      KAFKA_BOOTSTRAP_SERVERS: kafka-broker:9092
+
+      TELEMETRY_TOPIC: flowgate-telemetry
+
+    depends_on:
+
+      postgres-db:
+        condition: service_healthy
+
+      redis-cache:
+        condition: service_healthy
+
+      kafka-broker:
+        condition: service_healthy
+
+    ports:
+
+      - "8000:8000"
+
+    networks:
+      - flowgate
+  
+  analytics-worker:
+    build:
+      context: .
+      dockerfile: infra/docker/Worker.Dockerfile
+
+    container_name: flowgate-analytics-worker
+
+    restart: unless-stopped
+
+    environment:
+
+      DATABASE_URL: postgresql://telemetry_admin:telemetry_pass@timescaledb:5432/telemetry
+
+      KAFKA_BOOTSTRAP_SERVERS: kafka-broker:9092
+
+    depends_on:
+
+      kafka-broker:
+        condition: service_healthy
+
+      timescaledb:
+        condition: service_healthy
+
+    networks:
+      - flowgate
+
+  nginx-edge:
+
+    image: nginx:latest
+
+    container_name: flowgate-nginx
+
+    restart: unless-stopped
+
+    depends_on:
+
+      gateway:
+        condition: service_started
+
+    ports:
+
+      - "8080:80"
+
+    volumes:
+
+      - ./infra/nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+
+    networks:
+      - flowgate
+networks:
+
+  flowgate:
+
+    driver: bridge
